@@ -1,0 +1,28 @@
+# Dependencies & build outputs
+node_modules/
+frontend/node_modules/
+frontend/dist/
+.aws-sam/
+backend/.aws-sam/
+
+# Local environment & secret files
+.env
+.env.local
+frontend/.env
+frontend/.env.local
+*.pem
+*.key
+
+# Python cache & virtualenvs
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.log
