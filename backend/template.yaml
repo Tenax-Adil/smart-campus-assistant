@@ -1,0 +1,288 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Smart Campus Assistant serverless backend — REST API Gateway, Python 3.12
+  Lambda processor, DynamoDB PAY_PER_REQUEST table, private S3 media bucket
+  with browser presigned GET/PUT, Amazon Rekognition, and Amazon Polly.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  StageName:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - prod
+      - dev
+    Description: API Gateway deployment stage name.
+  GeminiApiKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional Google Gemini API key; falls back to rule-based NLP when empty.
+  AdminPasscode:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Maintenance Admin Portal passcode used to issue signed staff session tokens.
+
+Transform: AWS::Serverless-2016-10-31
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    Tags:
+      Project: SmartCampusAssistant
+      Environment: Assessment
+
+Resources:
+  CampusTicketsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: stores campus maintenance tickets & activity logs; PAY_PER_REQUEST for Free Tier
+        must:
+          - keep partition key ticketId (S) for direct lookups & PATCH updates
+          - keep PAY_PER_REQUEST billing mode
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: ticketId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: ticketId
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: Project
+          Value: SmartCampusAssistant
+        - Key: Environment
+          Value: Assessment
+
+  CampusMediaBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: private bucket for issue photos (uploads/), resolution photos (resolutions/), and Polly MP3 replies (audio/)
+        must:
+          - keep all 4 PublicAccessBlock flags true; access only via S3 presigned URLs
+          - keep 7-day lifecycle expiration & CORS GET/PUT for direct browser upload & playback
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - '*'
+            AllowedMethods:
+              - GET
+              - PUT
+              - HEAD
+            AllowedOrigins:
+              - '*'
+            ExposedHeaders:
+              - ETag
+            MaxAge: 3600
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireTemporaryMediaAfter7Days
+            Status: Enabled
+            ExpirationInDays: 7
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+      Tags:
+        - Key: Project
+          Value: SmartCampusAssistant
+        - Key: Environment
+          Value: Assessment
+
+  CampusMediaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: enforce HTTPS-only transport to CampusMediaBucket
+        must:
+          - keep aws:SecureTransport false deny statement
+    Properties:
+      Bucket: !Ref CampusMediaBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt CampusMediaBucket.Arn
+              - !Sub '${CampusMediaBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  CampusAssistantApi:
+    Type: AWS::Serverless::Api
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: REST API Gateway for /tickets, /uploads/*, /admin/login, and /webhook routes w/ CORS & throttling
+        must:
+          - keep CORS headers on both Cors & GatewayResponses (4XX/5XX)
+          - never add */* BinaryMediaTypes (breaks OPTIONS preflight)
+    Properties:
+      StageName: !Ref StageName
+      EndpointConfiguration:
+        Type: REGIONAL
+      Cors:
+        AllowMethods: "'GET,POST,PATCH,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: "'*'"
+      GatewayResponses:
+        DEFAULT_4XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: "'*'"
+              Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              Access-Control-Allow-Methods: "'GET,POST,PATCH,OPTIONS'"
+        DEFAULT_5XX:
+          ResponseParameters:
+            Headers:
+              Access-Control-Allow-Origin: "'*'"
+              Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              Access-Control-Allow-Methods: "'GET,POST,PATCH,OPTIONS'"
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          ThrottlingBurstLimit: 50
+          ThrottlingRateLimit: 25
+      Tags:
+        Project: SmartCampusAssistant
+        Environment: Assessment
+
+  TicketProcessorFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: handles student tickets, rollNo queries, direct S3 presigned uploads, Rekognition, Polly, and admin-authenticated updates
+        must:
+          - runtime python3.12, 30s timeout, 256MB memory
+          - least-privilege scoped IAM to CampusTicketsTable & CampusMediaBucket
+    Properties:
+      CodeUri: src/
+      Handler: app.lambda_handler
+      Description: Processes Smart Campus Helpdesk student tickets, admin actions, S3 uploads, Rekognition, and Polly.
+      Environment:
+        Variables:
+          TICKETS_TABLE_NAME: !Ref CampusTicketsTable
+          MEDIA_BUCKET_NAME: !Ref CampusMediaBucket
+          GEMINI_API_KEY: !Ref GeminiApiKey
+          ADMIN_PASSCODE: !Ref AdminPasscode
+          POLLY_VOICE_ID: Joanna
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: DynamoDBTicketAccess
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:Scan
+                - dynamodb:UpdateItem
+              Resource: !GetAtt CampusTicketsTable.Arn
+            - Sid: S3MediaAccess
+              Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+              Resource: !Sub '${CampusMediaBucket.Arn}/*'
+            - Sid: RekognitionDetectLabelsAccess
+              Effect: Allow
+              Action:
+                - rekognition:DetectLabels
+              Resource: '*'
+            - Sid: PollySynthesizeSpeechAccess
+              Effect: Allow
+              Action:
+                - polly:SynthesizeSpeech
+              Resource: '*'
+      Events:
+        AdminLogin:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CampusAssistantApi
+            Path: /admin/login
+            Method: post
+        CreateTicket:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CampusAssistantApi
+            Path: /tickets
+            Method: post
+        ListTickets:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CampusAssistantApi
+            Path: /tickets
+            Method: get
+        UpdateTicket:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CampusAssistantApi
+            Path: /tickets/{ticketId}
+            Method: patch
+        SwitchTicketVoice:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CampusAssistantApi
+            Path: /tickets/{ticketId}/voice
+            Method: post
+        PresignUpload:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CampusAssistantApi
+            Path: /uploads/presign
+            Method: post
+        AnalyzeUpload:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CampusAssistantApi
+            Path: /uploads/analyze
+            Method: post
+        WebhookIngest:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CampusAssistantApi
+            Path: /webhook
+            Method: post
+
+Outputs:
+  ApiEndpointUrl:
+    Description: Base HTTPS invoke URL for the Smart Campus Assistant REST API.
+    Value: !Sub 'https://${CampusAssistantApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}'
+  DynamoDBTableName:
+    Description: Name of the CampusTicketsTable DynamoDB table.
+    Value: !Ref CampusTicketsTable
+  S3BucketName:
+    Description: Name of the private CampusMediaBucket S3 bucket.
+    Value: !Ref CampusMediaBucket
+  LambdaFunctionName:
+    Description: Name of the TicketProcessorFunction AWS Lambda function.
+    Value: !Ref TicketProcessorFunction
