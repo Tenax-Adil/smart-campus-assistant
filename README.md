@@ -5,7 +5,8 @@ A production-structured serverless campus issue reporting, tracking, and mainten
 ## Author
 
 - **Name:** Adil Khan
-- **Batch:** AWS Batch 2
+- **Batch:** AWS Batch 9
+- **College Batch:** Batch 2
 - **College:** Zeal College of Engineering and Research
 
 ## Architecture
