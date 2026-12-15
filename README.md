@@ -2,6 +2,12 @@
 
 A production-structured serverless campus issue reporting, tracking, and maintenance management system built on AWS Free Tier services with a React (Vite + Tailwind CSS) frontend.
 
+## Author
+
+- **Name:** Adil Khan
+- **Batch:** AWS Batch 2
+- **College:** Zeal College of Engineering and Research
+
 ## Architecture
 
 - **Frontend (`frontend/`):** React + Vite + Tailwind CSS dark-mode portal with strict separation between:
